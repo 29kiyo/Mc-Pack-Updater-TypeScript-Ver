@@ -1,0 +1,93 @@
+name: Build EXE
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - 'README.md'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'リリースバージョン（例: v1.1.0）'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build (TypeScript → dist/)
+        run: npm run build
+
+      # ── onedir 相当 → zip ──
+      - name: Package (dir / unpacked)
+        run: npx electron-builder --win dir --publish never
+
+      - name: Zip unpacked build
+        run: Compress-Archive -Path release\win-unpacked -DestinationPath release\MC-Pack-Updater.zip
+
+      # ── onefile 相当 → portable exe ──
+      - name: Package (portable exe)
+        run: npx electron-builder --win portable --publish never
+
+      # ── push時: 「最新ビルド」を毎回上書き公開（手動操作なしで常に最新を取得可能にする） ──
+      - name: Publish rolling "latest build" release
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: latest-build
+          name: "🔧 最新ビルド（自動・pushのたび上書き）"
+          body: |
+            `main` への push のたびに自動更新される、動作確認用の最新ビルドです。
+            コミット: ${{ github.sha }}
+            正式なバージョンリリースではないため、安定版が欲しい場合は他のリリースをご利用ください。
+          prerelease: true
+          files: |
+            release\MC-Pack-Updater.zip
+            release\MC-Pack-Updater.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # ── 直前の正式リリースをプレリリースに変更（手動実行時のみ。latest-buildは対象外） ──
+      - name: Mark previous release as prerelease
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $releases = gh release list --limit 5 --json tagName | ConvertFrom-Json
+          $releases = $releases | Where-Object { $_.tagName -ne "latest-build" }
+          if ($releases.Count -ge 1) {
+            $prevTag = $releases[0].tagName
+            gh release edit $prevTag --prerelease
+            Write-Host "Marked $prevTag as prerelease"
+          }
+
+      # ── Release（アーティファクトを介さず直接作成。手動実行時のみ） ──
+      - name: Create Release
+        uses: softprops/action-gh-release@v3
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          tag_name: ${{ github.event.inputs.version }}
+          name: "MC-Pack-Updater ${{ github.event.inputs.version }}"
+          files: |
+            release\MC-Pack-Updater.zip
+            release\MC-Pack-Updater.exe
+          generate_release_notes: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

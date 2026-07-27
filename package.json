@@ -1,0 +1,66 @@
+{
+  "name": "mc-pack-updater",
+  "version": "1.5.0",
+  "description": "Minecraft Mod / ResourcePack / Shader / Plugin 一括アップデーター",
+  "main": "dist/main/main.js",
+  "author": "29kiyo",
+  "license": "MIT",
+  "scripts": {
+    "build": "tsc -p tsconfig.main.json && tsc --noEmit -p tsconfig.renderer.json && npm run bundle-renderer && npm run copy-assets",
+    "bundle-renderer": "esbuild src/renderer/ts/renderer.ts --bundle --minify --outfile=dist/renderer/bundle.js --platform=browser --target=chrome120",
+    "copy-assets": "node scripts/copy-assets.js",
+    "start": "npm run build && electron .",
+    "dist:dir": "npm run build && electron-builder --win dir",
+    "dist:portable": "npm run build && electron-builder --win portable",
+    "dist": "npm run build && electron-builder --win dir portable"
+  },
+  "devDependencies": {
+    "@types/adm-zip": "^0.5.5",
+    "@types/node": "^20.11.0",
+    "electron": "^30.0.0",
+    "electron-builder": "^24.13.3",
+    "esbuild": "^0.28.1",
+    "typescript": "^5.4.5"
+  },
+  "dependencies": {
+    "adm-zip": "^0.5.10"
+  },
+  "build": {
+    "appId": "com.mcpackupdater.app",
+    "productName": "MC-Pack-Updater",
+    "asar": true,
+    "files": [
+      "dist/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "assets",
+        "to": "assets"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.ico"
+    },
+    "portable": {
+      "artifactName": "MC-Pack-Updater.exe"
+    },
+    "directories": {
+      "output": "release"
+    }
+  }
+}
