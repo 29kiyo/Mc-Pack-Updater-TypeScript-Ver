@@ -1,6 +1,6 @@
 {
   "name": "mc-pack-updater",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Minecraft Mod / ResourcePack / Shader / Plugin 一括アップデーター",
   "main": "dist/main/main.js",
   "author": "29kiyo",
