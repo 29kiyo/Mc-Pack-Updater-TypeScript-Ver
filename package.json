@@ -6,10 +6,11 @@
   "author": "29kiyo",
   "license": "MIT",
   "scripts": {
-    "build": "tsc -p tsconfig.main.json && tsc --noEmit -p tsconfig.renderer.json && npm run bundle-renderer && npm run copy-assets",
-    "bundle-renderer": "esbuild src/renderer/ts/renderer.ts --bundle --minify --outfile=dist/renderer/bundle.js --platform=browser --target=chrome120",
+    "build": "npm run typecheck && node scripts/bundle.js",
+    "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "bundle": "node scripts/bundle.js",
     "copy-assets": "node scripts/copy-assets.js",
-    "start": "npm run build && electron .",
+    "start": "node scripts/start.js",
     "dist:dir": "npm run build && electron-builder --win dir",
     "dist:portable": "npm run build && electron-builder --win portable",
     "dist": "npm run build && electron-builder --win dir portable"
@@ -17,13 +18,11 @@
   "devDependencies": {
     "@types/adm-zip": "^0.5.5",
     "@types/node": "^20.11.0",
+    "adm-zip": "^0.5.10",
     "electron": "^30.0.0",
     "electron-builder": "^24.13.3",
     "esbuild": "^0.28.1",
     "typescript": "^5.4.5"
-  },
-  "dependencies": {
-    "adm-zip": "^0.5.10"
   },
   "build": {
     "appId": "com.mcpackupdater.app",

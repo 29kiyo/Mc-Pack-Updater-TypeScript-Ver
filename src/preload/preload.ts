@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webUtils } from "electron";
 
 const api = {
   config: {
@@ -22,6 +22,18 @@ const api = {
     readTextFile: (p: string) => ipcRenderer.invoke("fs:readTextFile", p),
     writeTextFile: (p: string, content: string) => ipcRenderer.invoke("fs:writeTextFile", p, content),
     removeFile: (p: string) => ipcRenderer.invoke("fs:removeFile", p),
+  },
+  undo: {
+    list: () => ipcRenderer.invoke("undo:list"),
+    revert: (id: string) => ipcRenderer.invoke("undo:revert", id),
+  },
+  health: {
+    run: (dir: string, mcVer: string, loader: string) => ipcRenderer.invoke("health:run", dir, mcVer, loader),
+  },
+  drop: {
+    // ドロップされた File からパスを得る（sandbox 有効時は webUtils 経由）
+    pathFor: (file: unknown) => webUtils.getPathForFile(file as never),
+    pathType: (p: string) => ipcRenderer.invoke("fs:pathType", p),
   },
   mc: {
     fetchVersions: () => ipcRenderer.invoke("mc:fetchVersions"),

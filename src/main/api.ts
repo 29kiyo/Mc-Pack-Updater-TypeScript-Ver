@@ -6,20 +6,90 @@ import {
 } from "../shared/constants";
 
 const USER_AGENT = "MC-Pack-Updater/6.0";
+const REQUEST_TIMEOUT_MS = 20_000;
+const MAX_RETRIES = 3;
+
+// ══════════════════════════════════════════════════════════════
+// HTTP 共通処理
+//  - タイムアウトなしの fetch は回線不調時に永久に待ち続けて「固まった」ように見えるため必ず期限を付ける
+//  - 429(レート制限) / 5xx / 通信エラーは指数バックオフで再試行する
+//  - 404 など「存在しない」ことを表す応答と、通信失敗を区別できるよう HttpError を投げる
+//    (通信失敗を「見つからない」と誤認すると、古いファイルを誤って削除する原因になる)
+// ══════════════════════════════════════════════════════════════
+export class HttpError extends Error {
+  constructor(public status: number, statusText: string) {
+    super(`HTTP ${status} ${statusText}`.trim());
+    this.name = "HttpError";
+  }
+}
+
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+type FetchInit = NonNullable<Parameters<typeof fetch>[1]>;
+
+async function fetchWithRetry(url: string, init: FetchInit = {}): Promise<Response> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    try {
+      const res = await fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+      if (res.status === 429 || res.status >= 500) {
+        lastErr = new HttpError(res.status, res.statusText);
+        if (attempt < MAX_RETRIES) {
+          const retryAfter = Number(res.headers.get("retry-after"));
+          await sleep(Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter, 10) * 1000 : 500 * 2 ** attempt);
+          continue;
+        }
+        throw lastErr;
+      }
+      return res;
+    } catch (e) {
+      if (e instanceof HttpError) throw e;
+      lastErr = e;
+      if (attempt < MAX_RETRIES) { await sleep(500 * 2 ** attempt); continue; }
+    }
+  }
+  if (lastErr instanceof Error && lastErr.name === "TimeoutError") throw new Error("通信がタイムアウトしました");
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
 
 export async function httpGetJson(url: string, headers: Record<string, string> = {}): Promise<any> {
-  const res = await fetch(url, { headers: { "User-Agent": USER_AGENT, ...headers } });
-  if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+  const res = await fetchWithRetry(url, { headers: { "User-Agent": USER_AGENT, ...headers } });
+  if (!res.ok) throw new HttpError(res.status, res.statusText);
   return res.json();
 }
 
-export function sha1File(path: string): string {
+async function httpPostJson(url: string, body: unknown): Promise<any> {
+  const res = await fetchWithRetry(url, {
+    method: "POST",
+    headers: { "User-Agent": USER_AGENT, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new HttpError(res.status, res.statusText);
+  return res.json();
+}
+
+const isNotFound = (e: unknown) => e instanceof HttpError && e.status === 404;
+
+// 同じファイル（パス・サイズ・更新日時が同じ）のハッシュは再計算しない。
+// ストリームで読むため、大きなファイルでもメモリを使わず、読み込み待ちの間も他の処理が進む。
+const sha1Cache = new Map<string, string>();
+export async function sha1File(file: string): Promise<string> {
+  const st = await fs.promises.stat(file);
+  const key = `${file}|${st.size}|${st.mtimeMs}`;
+  const hit = sha1Cache.get(key);
+  if (hit) return hit;
   const h = crypto.createHash("sha1");
-  h.update(fs.readFileSync(path));
-  return h.digest("hex");
+  for await (const chunk of fs.createReadStream(file)) h.update(chunk as Buffer);
+  const digest = h.digest("hex");
+  if (sha1Cache.size > 4000) sha1Cache.clear();
+  sha1Cache.set(key, digest);
+  return digest;
 }
 
 export function cleanName(raw: string): string {
+  // "3D+Ladders+v1.2" のように空白の代わりに + が使われている名前は空白に直す
+  if (!/\s/.test(raw) && raw.includes("+")) raw = raw.replace(/\+/g, " ");
+  // "0.7.0+1.20.x-1.21.x" のように + を含む末尾のバージョン表記
+  raw = raw.replace(/[\s_\-.]+v?\d+(?:\.\d+)+\+[\w.+\-]*$/i, "");
   let n = raw.replace(/[\s_\-.]+(mc|for|fabric|forge|neoforge)\d+[.\d]*$/i, "");
   n = n.replace(/[\s_\-.]+v\d+[.\d]*[a-zA-Z]*$/i, "");
   n = n.replace(/[\s_\-.]+\d+\.\d+[.\d]*[a-zA-Z]*$/i, "");
@@ -27,7 +97,9 @@ export function cleanName(raw: string): string {
   return n || raw;
 }
 
-export async function fetchMcVersions(): Promise<string[]> {
+// ※ renderer 側は IPC 経由で値のコピーを受け取るため、配列の同一性では「フォールバックかどうか」を
+//   判定できない。そのため offline フラグを明示的に返す。
+export async function fetchMcVersions(): Promise<{ versions: string[]; offline: boolean }> {
   try {
     const data = await httpGetJson(`${MODRINTH_API}/tag/game_version`);
     const releases: string[] = data
@@ -42,56 +114,78 @@ export async function fetchMcVersions(): Promise<string[]> {
       }
       return 0;
     });
-    return releases.length ? releases : MC_VERSIONS_FALLBACK;
+    return releases.length ? { versions: releases, offline: false } : { versions: MC_VERSIONS_FALLBACK, offline: true };
   } catch {
-    return MC_VERSIONS_FALLBACK;
+    return { versions: MC_VERSIONS_FALLBACK, offline: true };
   }
 }
 
 // ── Modrinth ──────────────────────────────────────────────
-export async function mrFindProject(sha1: string | null, modId: string, name: string, mrType: string): Promise<string | null> {
-  const attempts: Array<() => Promise<string | null>> = [
-    async () => sha1 ? (await httpGetJson(`${MODRINTH_API}/version_file/${sha1}?algorithm=sha1`)).project_id ?? null : null,
-    async () => modId ? (await httpGetJson(`${MODRINTH_API}/project/${modId}`)).id ?? null : null,
-  ];
-  for (const fn of attempts) {
+export interface ProjectMatch {
+  pid: string;
+  title: string | null;
+  /** ハッシュ・ID・タイトル完全一致で特定できた場合 true。名前検索の「それらしい候補」は false */
+  exact: boolean;
+  via: "hash" | "id" | "search";
+}
+
+const normTitle = (s: string) => s.toLowerCase().replace(/§./g, "").replace(/[^a-z0-9\u3040-\u30ff\u4e00-\u9fff]+/g, "");
+
+/** 名前の一致度が十分高いか（完全一致、または一方が他方をほぼ含む） */
+function isGoodMatch(query: string, title: string): boolean {
+  const a = normTitle(query), b = normTitle(title);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const [s, l] = a.length < b.length ? [a, b] : [b, a];
+  return l.includes(s) && s.length / l.length >= 0.6;
+}
+
+/**
+ * Modrinth のプロジェクトを特定する。
+ * strict=true（手元のファイルを更新する場合）では、名前検索の結果が名前とほぼ一致しないときは null を返す。
+ * 以前は検索結果の先頭を無条件に採用していたため、Modrinth にない自作パックなどが
+ * まったく別のプロジェクトに置き換わる（旧ファイル削除ONだと元のファイルまで消える）恐れがあった。
+ */
+export async function mrFindProject(sha1: string | null, modId: string, name: string, mrType: string, strict = false): Promise<ProjectMatch | null> {
+  let netErr: unknown = null;
+  if (sha1) {
     try {
-      const r = await fn();
-      if (r) return r;
-    } catch { /* try next */ }
+      const v = await httpGetJson(`${MODRINTH_API}/version_file/${sha1}?algorithm=sha1`);
+      if (v.project_id) return { pid: v.project_id, title: null, exact: true, via: "hash" };
+    } catch (e) { if (!isNotFound(e)) netErr = e; }
   }
-  try {
-    const params = new URLSearchParams({
-      query: name, limit: "5",
-      facets: JSON.stringify([[`project_type:${mrType}`]]),
-    });
-    const hits = (await httpGetJson(`${MODRINTH_API}/search?${params}`)).hits ?? [];
-    if (!hits.length) return null;
-    const exact = hits.find((h: any) => (h.title ?? "").toLowerCase() === name.toLowerCase());
-    return (exact ?? hits[0]).project_id;
-  } catch {
+  if (modId) {
+    try {
+      const p = await httpGetJson(`${MODRINTH_API}/project/${encodeURIComponent(modId)}`);
+      if (p.id) return { pid: p.id, title: p.title ?? null, exact: true, via: "id" };
+    } catch (e) { if (!isNotFound(e)) netErr = e; }
+  }
+  const params = new URLSearchParams({
+    query: name, limit: "5",
+    facets: JSON.stringify([[`project_type:${mrType}`]]),
+  });
+  const hits: any[] = (await httpGetJson(`${MODRINTH_API}/search?${params}`)).hits ?? [];
+  if (!hits.length) {
+    if (netErr) throw netErr;
     return null;
   }
+  const exactHit = hits.find(h => normTitle(h.title ?? "") === normTitle(name) || String(h.slug ?? "").toLowerCase() === name.toLowerCase());
+  if (exactHit) return { pid: exactHit.project_id, title: exactHit.title ?? null, exact: true, via: "search" };
+  const goodHit = hits.find(h => isGoodMatch(name, h.title ?? ""));
+  if (goodHit) return { pid: goodHit.project_id, title: goodHit.title ?? null, exact: false, via: "search" };
+  if (strict) return null;
+  return { pid: hits[0].project_id, title: hits[0].title ?? null, exact: false, via: "search" };
 }
 
 export async function mrGetVersions(pid: string, mcVer: string, loader: string, mrType = MR_MOD): Promise<any[]> {
+  const p = new URLSearchParams({ game_versions: JSON.stringify([mcVer]) });
+  if (mrType === MR_MOD) p.set("loaders", JSON.stringify([loader]));
   try {
-    const p = new URLSearchParams({ game_versions: JSON.stringify([mcVer]) });
-    if (mrType === MR_MOD) p.set("loaders", JSON.stringify([loader]));
     return await httpGetJson(`${MODRINTH_API}/project/${pid}/version?${p}`);
-  } catch {
-    return [];
+  } catch (e) {
+    if (isNotFound(e)) return [];
+    throw e;
   }
-}
-
-async function httpPostJson(url: string, body: unknown): Promise<any> {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "User-Agent": USER_AGENT, "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
-  return res.json();
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -100,9 +194,7 @@ async function httpPostJson(url: string, body: unknown): Promise<any> {
 // 「対応MCバージョン・Loaderでの最新バージョン」を1リクエストで一括取得する。
 // Mod一括更新のように「ローカルにファイルが既にある」場合にのみ使える
 // （名前検索のみのMod検索タブでは使えない＝そちらは従来どおり）。
-// 1回のAPI呼び出しでN個のModを解決できるため、N×2回だった問い合わせを
-// 実質1回（+見つからなかった分のフォールバック）まで減らせる。
-const BULK_CHUNK_SIZE = 200; // Modrinth側の上限は非公開のため安全マージンを取って分割
+const BULK_CHUNK_SIZE = 200;
 
 export async function mrBulkLatestVersionsByHash(
   hashes: string[], loader: string, mcVer: string,
@@ -148,42 +240,38 @@ export function mrBestFile(versionObj: any): [string | null, string | null] {
 
 // ── CurseForge ────────────────────────────────────────────
 async function cfReq(url: string, apiKey: string): Promise<any> {
-  const res = await fetch(url, {
+  const res = await fetchWithRetry(url, {
     headers: { "User-Agent": USER_AGENT, "x-api-key": apiKey, "Accept": "application/json" },
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+  if (!res.ok) {
+    if (res.status === 401 || res.status === 403) throw new Error(`HTTP ${res.status}（APIキーが正しいか確認してください）`);
+    throw new HttpError(res.status, res.statusText);
+  }
   return res.json();
 }
 
-export async function cfSearch(name: string, apiKey: string, classId: number): Promise<number | null> {
+export async function cfSearch(name: string, apiKey: string, classId: number, strict = false): Promise<{ id: number; websiteUrl: string | null } | null> {
   const params = new URLSearchParams({
     gameId: String(CF_GAME), classId: String(classId),
     searchFilter: name, pageSize: "5", sortField: "2", sortOrder: "desc",
   });
-  try {
-    const results = (await cfReq(`${CURSEFORGE_API}/mods/search?${params}`, apiKey)).data ?? [];
-    if (!results.length) return null;
-    const exact = results.find((r: any) => (r.name ?? "").toLowerCase() === name.toLowerCase());
-    return (exact ?? results[0]).id;
-  } catch {
-    return null;
-  }
+  const results = (await cfReq(`${CURSEFORGE_API}/mods/search?${params}`, apiKey)).data ?? [];
+  if (!results.length) return null;
+  const exact = results.find((r: any) => (r.name ?? "").toLowerCase() === name.toLowerCase());
+  const hit = exact ?? results.find((r: any) => isGoodMatch(name, r.name ?? "")) ?? (strict ? null : results[0]);
+  return hit ? { id: hit.id, websiteUrl: hit.links?.websiteUrl ?? null } : null;
 }
 
 export async function cfGetFile(cfId: number, mcVer: string, loader: string, apiKey: string, mrType = MR_MOD): Promise<any | null> {
   const loaderId = mrType === MR_MOD ? (CF_LOADER[loader] ?? 0) : 0;
   const params = new URLSearchParams({ gameVersion: mcVer, modLoaderType: String(loaderId), pageSize: "10" });
-  try {
-    const files = (await cfReq(`${CURSEFORGE_API}/mods/${cfId}/files?${params}`, apiKey)).data ?? [];
-    files.sort((a: any, b: any) => {
-      const ra = a.releaseType ?? 9, rb = b.releaseType ?? 9;
-      if (ra !== rb) return ra - rb;
-      return (b.id ?? 0) - (a.id ?? 0);
-    });
-    return files[0] ?? null;
-  } catch {
-    return null;
-  }
+  const files = (await cfReq(`${CURSEFORGE_API}/mods/${cfId}/files?${params}`, apiKey)).data ?? [];
+  files.sort((a: any, b: any) => {
+    const ra = a.releaseType ?? 9, rb = b.releaseType ?? 9;
+    if (ra !== rb) return ra - rb;
+    return (b.id ?? 0) - (a.id ?? 0);
+  });
+  return files[0] ?? null;
 }
 
 export type LogCb = (msg: string, tag?: string) => void;
@@ -193,34 +281,54 @@ export interface FindDlInfoResult {
   dlFname: string | null;
   source: string | null;
   versionObj: any | null;
+  /** 通信エラー等で「本当に存在しないのか」を判定できなかった場合 true（この場合ファイル削除系の処理は行わない） */
+  hadError: boolean;
+  /** 変更後のバージョン表記と対応ローダー（確認画面・結果表示用） */
+  newVersion: string | null;
+  newLoaders: string[];
+  /** ブラウザで開けるプロジェクトページ */
+  projectUrl: string | null;
+  /** 外部ツールからDLできない場合に、手動DL用として案内するURL */
+  manualUrl: string | null;
 }
 
 // ── リクエストキャッシュ（1回の実行内で同一プロジェクト/バージョンへの
 //    問い合わせが重複した場合に、実際のAPIリクエストを再利用して減らす）
 //    Promiseをキャッシュする single-flight 方式のため、並列実行中に
 //    同じキーへ複数ワーカーが同時に到達しても実際のリクエストは1回で済む。
+//    失敗した結果はキャッシュに残さない（一時的な通信エラーが以降ずっと再利用されるのを防ぐ）。
 export interface RequestCache {
-  projectLookup: Map<string, Promise<string | null>>;
+  projectLookup: Map<string, Promise<ProjectMatch | null>>;
   versionLookup: Map<string, Promise<any[]>>;
+  slugLookup: Map<string, Promise<string>>;
 }
 export function createRequestCache(): RequestCache {
-  return { projectLookup: new Map(), versionLookup: new Map() };
+  return { projectLookup: new Map(), versionLookup: new Map(), slugLookup: new Map() };
 }
 
-function cachedFindProject(cache: RequestCache | undefined, sha1: string | null, modId: string, name: string, mrType: string): Promise<string | null> {
-  if (!cache) return mrFindProject(sha1, modId, name, mrType);
-  const key = `${sha1 ?? ""}|${modId}|${name.toLowerCase()}|${mrType}`;
-  let p = cache.projectLookup.get(key);
-  if (!p) { p = mrFindProject(sha1, modId, name, mrType); cache.projectLookup.set(key, p); }
+function memo<T>(map: Map<string, Promise<T>>, key: string, make: () => Promise<T>): Promise<T> {
+  let p = map.get(key);
+  if (!p) {
+    p = make();
+    map.set(key, p);
+    p.catch(() => { if (map.get(key) === p) map.delete(key); });
+  }
   return p;
+}
+
+function cachedFindProject(cache: RequestCache | undefined, sha1: string | null, modId: string, name: string, mrType: string, strict: boolean): Promise<ProjectMatch | null> {
+  if (!cache) return mrFindProject(sha1, modId, name, mrType, strict);
+  return memo(cache.projectLookup, `${sha1 ?? ""}|${modId}|${name.toLowerCase()}|${mrType}|${strict}`, () => mrFindProject(sha1, modId, name, mrType, strict));
 }
 
 export function cachedGetVersions(cache: RequestCache | undefined, pid: string, mcVer: string, loader: string, mrType: string): Promise<any[]> {
   if (!cache) return mrGetVersions(pid, mcVer, loader, mrType);
-  const key = `${pid}|${mcVer}|${loader}|${mrType}`;
-  let p = cache.versionLookup.get(key);
-  if (!p) { p = mrGetVersions(pid, mcVer, loader, mrType); cache.versionLookup.set(key, p); }
-  return p;
+  return memo(cache.versionLookup, `${pid}|${mcVer}|${loader}|${mrType}`, () => mrGetVersions(pid, mcVer, loader, mrType));
+}
+
+/** Modrinth プロジェクトの slug（= 多くの場合 mod_id と一致）を返す。依存Modが導入済みかの判定に使う */
+export function cachedGetSlug(cache: RequestCache, pid: string): Promise<string> {
+  return memo(cache.slugLookup, pid, async () => String((await httpGetJson(`${MODRINTH_API}/project/${pid}`)).slug ?? ""));
 }
 
 export async function findDlInfo(
@@ -231,13 +339,20 @@ export async function findDlInfo(
 ): Promise<FindDlInfoResult> {
   const doMr = mode === DL_BOTH || mode === DL_CF_FIRST || mode === DL_MR;
   const doCf = mode === DL_BOTH || mode === DL_CF_FIRST || mode === DL_CF;
-  const result: FindDlInfoResult = { dlUrl: null, dlFname: null, source: null, versionObj: null };
+  const result: FindDlInfoResult = {
+    dlUrl: null, dlFname: null, source: null, versionObj: null, hadError: false,
+    newVersion: null, newLoaders: [], projectUrl: null, manualUrl: null,
+  };
 
   const tryMr = async () => {
     try {
-      const sha1 = path && fs.existsSync(path) ? sha1File(path) : null;
-      const pid = await cachedFindProject(cache, sha1, modId, name, mrType);
-      if (!pid) { logCb("  Modrinth: 見つからず", "warn"); return; }
+      const sha1 = path && fs.existsSync(path) ? await sha1File(path) : null;
+      // 手元のファイルがある場合は、名前だけの曖昧な一致で別のプロジェクトに置き換えないよう厳密に判定する
+      const match = await cachedFindProject(cache, sha1, modId, name, mrType, !!path);
+      if (!match) { logCb(path ? "  Modrinth: 一致するプロジェクトが見つかりません（名前が近い候補もなし）" : "  Modrinth: 見つからず", "warn"); return; }
+      if (match.via === "search") logCb(`  Modrinth: 「${match.title ?? match.pid}」${match.exact ? "と一致" : "を候補として使用（名前が完全一致ではありません）"}`, match.exact ? "info" : "warn");
+      const pid = match.pid;
+      result.projectUrl = `https://modrinth.com/project/${pid}`;
       let vs: any[];
       if (verOverride) {
         vs = [await httpGetJson(`${MODRINTH_API}/version/${verOverride}`)];
@@ -246,22 +361,43 @@ export async function findDlInfo(
         vs = await cachedGetVersions(cache, pid, mcVer, loader, mrType);
       }
       if (!vs.length) { logCb(`  Modrinth: ${mcVer} 対応なし`, "warn"); return; }
-      result.versionObj = vs[0];
       const [du, df] = mrBestFile(vs[0]);
+      if (!du || !df) { logCb("  Modrinth: ダウンロード可能なファイルがありません", "warn"); return; }
+      result.versionObj = vs[0];
+      result.newVersion = vs[0].version_number ?? null;
+      result.newLoaders = Array.isArray(vs[0].loaders) ? vs[0].loaders : [];
       result.dlUrl = du; result.dlFname = df; result.source = "Modrinth";
       logCb(`  ✓ Modrinth: ${df}`, "ok");
-    } catch (e: any) { logCb(`  Modrinth エラー: ${e.message ?? e}`, "err"); }
+    } catch (e: any) {
+      result.hadError = true;
+      logCb(`  Modrinth エラー: ${e.message ?? e}`, "err");
+    }
   };
 
   const tryCf = async () => {
     try {
-      const cfId = await cfSearch(name, cfKey, cfClass);
-      if (!cfId) { logCb("  CurseForge: 見つからず", "warn"); return; }
+      const cf = await cfSearch(name, cfKey, cfClass, !!path);
+      if (!cf) { logCb("  CurseForge: 見つからず", "warn"); return; }
+      const cfId = cf.id;
+      result.projectUrl = result.projectUrl ?? cf.websiteUrl;
       const fi = await cfGetFile(cfId, mcVer, loader, cfKey, mrType);
       if (!fi) { logCb(`  CurseForge: ${mcVer} 対応なし`, "warn"); return; }
+      if (!fi.downloadUrl) {
+        // 作者がサードパーティ配布を禁止している場合、APIはURLを返さない
+        logCb(`  CurseForge: ${fi.fileName} は外部ツールからのDLが許可されていません（CurseForgeのサイトから手動でDLしてください）`, "warn");
+        result.manualUrl = cf.websiteUrl;
+        return;
+      }
+      result.newVersion = fi.displayName ?? fi.fileName ?? null;
+      result.newLoaders = (Array.isArray(fi.gameVersions) ? fi.gameVersions : [])
+        .filter((g: unknown) => typeof g === "string" && /^(fabric|forge|neoforge|quilt)$/i.test(g))
+        .map((g: string) => g.toLowerCase());
       result.dlUrl = fi.downloadUrl; result.dlFname = fi.fileName; result.source = "CurseForge";
       logCb(`  ✓ CurseForge: ${fi.fileName}`, "ok");
-    } catch (e: any) { logCb(`  CurseForge エラー: ${e.message ?? e}`, "err"); }
+    } catch (e: any) {
+      result.hadError = true;
+      logCb(`  CurseForge エラー: ${e.message ?? e}`, "err");
+    }
   };
 
   if (mode === DL_CF_FIRST) {
@@ -276,40 +412,48 @@ export async function findDlInfo(
 
 // ── Plugin (Modrinth) ────────────────────────────────────────
 export async function mrSearchPlugin(name: string): Promise<string | null> {
-  try {
-    const params = new URLSearchParams({ query: name, limit: "5", facets: JSON.stringify([["project_type:plugin"]]) });
-    const hits = (await httpGetJson(`${MODRINTH_API}/search?${params}`)).hits ?? [];
-    if (!hits.length) return null;
-    const exact = hits.find((h: any) => (h.title ?? "").toLowerCase() === name.toLowerCase());
-    return (exact ?? hits[0]).project_id;
-  } catch {
-    return null;
-  }
+  const params = new URLSearchParams({ query: name, limit: "5", facets: JSON.stringify([["project_type:plugin"]]) });
+  const hits = (await httpGetJson(`${MODRINTH_API}/search?${params}`)).hits ?? [];
+  if (!hits.length) return null;
+  const exact = hits.find((h: any) => (h.title ?? "").toLowerCase() === name.toLowerCase());
+  return (exact ?? hits[0]).project_id;
 }
 
 export async function mrGetPluginVersions(pid: string, loaders?: string[]): Promise<any[]> {
+  const params = new URLSearchParams({ loaders: JSON.stringify(loaders ?? []) });
   try {
-    const params = new URLSearchParams({ loaders: JSON.stringify(loaders ?? []) });
     return await httpGetJson(`${MODRINTH_API}/project/${pid}/version?${params}`);
-  } catch {
-    return [];
+  } catch (e) {
+    if (isNotFound(e)) return [];
+    throw e;
   }
 }
 
-export async function findPlugin(name: string, logCb: LogCb, verId?: string | null, loaders?: string[]):
-  Promise<{ dlUrl: string | null; dlFname: string | null; pid: string | null }> {
+export interface PluginFindResult {
+  dlUrl: string | null; dlFname: string | null; pid: string | null; hadError: boolean;
+  newVersion: string | null; newLoaders: string[]; projectUrl: string | null;
+}
+
+export async function findPlugin(name: string, logCb: LogCb, verId?: string | null, loaders?: string[]): Promise<PluginFindResult> {
+  const empty: PluginFindResult = { dlUrl: null, dlFname: null, pid: null, hadError: false, newVersion: null, newLoaders: [], projectUrl: null };
   try {
     const pid = await mrSearchPlugin(name);
-    if (!pid) { logCb("  Modrinth: 見つからず", "warn"); return { dlUrl: null, dlFname: null, pid: null }; }
+    if (!pid) { logCb("  Modrinth: 見つからず", "warn"); return empty; }
+    const projectUrl = `https://modrinth.com/project/${pid}`;
     let vs: any[];
     if (verId) vs = [await httpGetJson(`${MODRINTH_API}/version/${verId}`)];
     else vs = await mrGetPluginVersions(pid, loaders);
-    if (!vs.length) { logCb("  Modrinth: 対応バージョンなし", "warn"); return { dlUrl: null, dlFname: null, pid }; }
+    if (!vs.length) { logCb("  Modrinth: 対応バージョンなし", "warn"); return { ...empty, pid, projectUrl }; }
     const [du, df] = mrBestFile(vs[0]);
+    if (!du || !df) { logCb("  Modrinth: ダウンロード可能なファイルがありません", "warn"); return { ...empty, pid, projectUrl }; }
     logCb(`  ✓ Modrinth: ${df}`, "ok");
-    return { dlUrl: du, dlFname: df, pid };
+    return {
+      dlUrl: du, dlFname: df, pid, hadError: false, projectUrl,
+      newVersion: vs[0].version_number ?? null,
+      newLoaders: Array.isArray(vs[0].loaders) ? vs[0].loaders : [],
+    };
   } catch (e: any) {
     logCb(`  Modrinth エラー: ${e.message ?? e}`, "err");
-    return { dlUrl: null, dlFname: null, pid: null };
+    return { ...empty, hadError: true };
   }
 }

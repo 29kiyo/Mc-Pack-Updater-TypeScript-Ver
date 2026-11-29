@@ -1,3 +1,5 @@
+import type { HealthReport, RevertResult, RunResult, UndoSessionInfo } from "./types";
+
 export {};
 
 declare global {
@@ -16,16 +18,19 @@ declare global {
         writeTextFile: (p: string, content: string) => Promise<void>;
         removeFile: (p: string) => Promise<void>;
       };
-      mc: { fetchVersions: () => Promise<string[]> };
+      undo: { list: () => Promise<UndoSessionInfo[]>; revert: (id: string) => Promise<RevertResult> };
+      health: { run: (dir: string, mcVer: string, loader: string) => Promise<HealthReport> };
+      drop: { pathFor: (file: File) => string; pathType: (p: string) => Promise<"dir" | "file" | "none"> };
+      mc: { fetchVersions: () => Promise<{ versions: string[]; offline: boolean }> };
       dir: { load: (dir: string, ext: string) => Promise<any[]>; loadProfile: (base: string) => Promise<Record<string, string>> };
       plugin: { loadDir: (dir: string) => Promise<any[]>; versionOptions: (name: string, loaders?: string[]) => Promise<any[]> };
       mod: { versionOptions: (item: any, mcVer: string, loader: string, mrType: string) => Promise<any[]> };
       run: {
         cancel: () => Promise<void>;
-        mod: (tasks: any[], opt: any) => Promise<any>;
-        search: (items: any[], opt: any) => Promise<any>;
-        plugin: (plugins: any[], opt: any) => Promise<any>;
-        psearch: (items: any[], outDir: string, loaderName: string, concurrency: number) => Promise<any>;
+        mod: (tasks: any[], opt: any) => Promise<RunResult>;
+        search: (items: any[], opt: any) => Promise<RunResult>;
+        plugin: (plugins: any[], opt: any) => Promise<RunResult>;
+        psearch: (items: any[], outDir: string, loaderName: string, concurrency: number) => Promise<RunResult>;
         inspect: (folder: string) => Promise<void>;
       };
       on: {
