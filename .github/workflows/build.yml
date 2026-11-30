@@ -46,6 +46,30 @@ jobs:
       - name: Package (portable exe)
         run: npx electron-builder --win portable --publish never
 
+      # ── インストーラー（Inno Setup）: onedir のビルド結果（release\win-unpacked）をまとめる ──
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          # ランナーに入っていなければ Chocolatey で入れる。インストール先は "Inno Setup 6" / "Inno Setup 7" など版で変わるため探して使う
+          function Find-Iscc {
+            Get-ChildItem -Path ${env:ProgramFiles(x86)}, $env:ProgramFiles -Directory -Filter 'Inno Setup *' -ErrorAction SilentlyContinue |
+              Sort-Object Name -Descending |
+              ForEach-Object { Join-Path $_.FullName 'ISCC.exe' } |
+              Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) { throw 'Inno Setup (ISCC.exe) not found' }
+          Write-Host "ISCC: $iscc"
+          # 手動実行（正式リリース）のときは入力されたバージョン、push のときは package.json のバージョン
+          $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ('${{ github.event.inputs.version }}') { $ver = '${{ github.event.inputs.version }}'.TrimStart('v') }
+          & $iscc "/DMyAppVersion=$ver" installer\MC-Pack-Updater.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+
       # ── push時: 「最新ビルド」を毎回上書き公開（手動操作なしで常に最新を取得可能にする） ──
       - name: Publish rolling "latest build" release
         if: github.event_name == 'push'
@@ -61,6 +85,7 @@ jobs:
           files: |
             release\MC-Pack-Updater.zip
             release\MC-Pack-Updater.exe
+            release\MC-Pack-Updater-Setup.exe
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -88,6 +113,7 @@ jobs:
           files: |
             release\MC-Pack-Updater.zip
             release\MC-Pack-Updater.exe
+            release\MC-Pack-Updater-Setup.exe
           generate_release_notes: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

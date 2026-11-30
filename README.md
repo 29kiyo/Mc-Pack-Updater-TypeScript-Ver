@@ -34,8 +34,19 @@ Minecraft の Mod / ResourcePack / Shader / Plugin を一括アップデート�
 |---|---|
 | `MC-Pack-Updater.zip` | 推奨。解凍してフォルダ内の `MC-Pack-Updater.exe` を実行 |
 | `MC-Pack-Updater.exe` | 単体（portable）EXE。SmartScreenの警告が出る場合あり |
+| `MC-Pack-Updater-Setup.exe` | インストーラー版。スタートメニューへの登録とアンインストールに対応（管理者権限は不要） |
 
 `main` ブランチに push されるたびに **🔧 最新ビルド（自動）** というリリースが自動更新されます。動作確認用の最新ビルドが常時ここから取得できます。
+
+### インストーラー版について
+
+`MC-Pack-Updater-Setup.exe`（[Inno Setup](https://jrsoftware.org/isinfo.php) 製）を実行すると、通常のアプリと同じようにインストールできます。
+
+- 既定では **管理者権限なし** で、ユーザーごとにインストールします（`%LOCALAPPDATA%\Programs\MC-Pack-Updater`）。開始時の確認で「すべてのユーザー用」を選ぶと `Program Files` へインストールできます
+- スタートメニューに登録されます。デスクトップのショートカットは、インストール中の選択で作成できます（既定ではオフ）
+- 日本語 / 英語に対応しています（Windows の言語に合わせて自動で選ばれます）
+- 新しいバージョンのインストーラーをそのまま実行すると、**上書きでアップデート** できます（設定は引き継がれます）
+- アンインストールは、Windows の「設定 → アプリ」から行えます。設定ファイル（`.mc_pack_updater_config.json`）と元に戻す履歴は、アンインストールしても削除されません
 
 ## 使い方
 
@@ -230,7 +241,7 @@ Mod名やスラッグIDを直接指定して新規ダウンロードできます
 
 - WindowsのSmartScreenは、ダウンロード数・配布実績が少ないEXEを「信頼の実績がない」と判断して警告を出す仕組みになっています
 - `デジタル署名`を取得・適用していないため、発行元が「不明な発行元」と表示されます
-- Electronでビルドしたexeも、署名なしの場合は同様に警告対象になります
+- Electronでビルドしたexeも、署名なしの場合は同様に警告対象になります（インストーラー `MC-Pack-Updater-Setup.exe` も同様です）
 
 **回避方法**
 
@@ -290,9 +301,11 @@ main / preload / renderer はそれぞれ [esbuild](https://esbuild.github.io/) 
 npm run dist:dir       # release/win-unpacked （onedir相当）
 npm run dist:portable  # release/MC-Pack-Updater.exe （onefile相当）
 npm run dist            # 両方
+npm run dist:installer  # release/MC-Pack-Updater-Setup.exe （インストーラー。Inno Setup 6 以降が必要: winget install JRSoftware.InnoSetup）
+npm run installer       # release/win-unpacked がすでにあるときに、インストーラーだけ作る
 ```
 
-GitHub Actions (`.github/workflows/build.yml`) が `windows-2025-vs2026` ランナー上で同様のビルドを行い、pushのたびに最新ビルドを自動公開します。`workflow_dispatch` を手動実行するとバージョン番号付きの正式リリースも作成できます。
+GitHub Actions (`.github/workflows/build.yml`) が `windows-2025-vs2026` ランナー上で同様のビルドを行い、pushのたびに最新ビルド（zip / portable exe / インストーラー）を自動公開します。`workflow_dispatch` を手動実行するとバージョン番号付きの正式リリースも作成できます。
 
 ### ディレクトリ構成
 
@@ -315,7 +328,8 @@ src/
     ts/dialogs.ts  確認画面・結果表・元に戻す画面
     ts/filelist.ts 一覧（チェック・絞り込み・並べ替え・詳細パネル）
   shared/      定数・型定義（DLモード等）
-scripts/       ビルド用スクリプト（bundle.js / start.js / copy-assets.js）
+scripts/       ビルド用スクリプト（bundle.js / start.js / build-installer.js / copy-assets.js）
+installer/     Inno Setup のスクリプト（MC-Pack-Updater.iss）
 assets/        アイコン・スクリーンショット・APIキー取得ガイド(PDF)
 .github/workflows/build.yml
 ```
@@ -323,6 +337,7 @@ assets/        アイコン・スクリーンショット・APIキー取得ガ�
 ## 更新履歴
 
 ### v1.6.0
+- **インストーラー版（Inno Setup）を追加**（`MC-Pack-Updater-Setup.exe`。管理者権限なしでインストール、スタートメニュー登録、アンインストール、上書きアップデートに対応）
 - **画面（UI / UX）を作り直し**（左メニュー + 上部タブ、操作ボタンを整理、ライト / ダーク両対応）
 - **更新前の確認画面を追加**（更新先の Minecraft バージョンとローダーを確認）
 - **結果表を追加**（変更内容・失敗の理由・ページを開く・失敗分の再試行）
